@@ -1,10 +1,11 @@
 import { GoogleGenAI, Type } from '@google/genai';
 
-const MODEL = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
-const FALLBACK_MODELS = ['gemini-2.5-flash', 'gemini-2.0-flash', 'gemini-3.8-flash'];
+const MODEL = process.env.GEMINI_MODEL || 'gemini-3.8-flash';
 const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || '')
   .split(',').map((s) => s.trim()).filter(Boolean);
-const ENABLE_SEARCH = process.env.ENABLE_SEARCH === 'true';
+// 실시간 검색은 기본으로 켜짐. 끄려면 환경변수 ENABLE_SEARCH=false
+const ENABLE_SEARCH = process.env.ENABLE_SEARCH !== 'false';
+export const config = { maxDuration: 60 };
 const IS_PROD = process.env.VERCEL_ENV === 'production';
 
 const CATEGORIES = ['전체', '축제', '공연', '전시', '대학·청년'];
@@ -110,57 +111,35 @@ const systemInstruction = `
 5. 반드시 요청된 JSON Schema에 맞춰 반환합니다.
 `;
 
-function isTransientError(err) {
-  const msg = String(err?.message || '');
-  const status = String(err?.status || err?.code || '');
-  return /\b(429|500|502|503|504)\b|UNAVAILABLE|OVERLOADED|RESOURCE_EXHAUSTED|HIGH DEMAND|INTERNAL/i.test(
-    `${status} ${msg}`
-  );
+const FALLBACK_MODELS = ['gemini-3.8-flash'];
+
+// 모델 응답에서 JSON 부분만 꺼내 해석
+function parseJson(text) {
+  const t = String(text ?? '');
+  return JSON.parse(t.slice(t.indexOf('{'), t.lastIndexOf('}') + 1));
 }
 
-function isModelUnavailableError(err) {
-  return /404|NOT_FOUND|not found|not supported/i.test(String(err?.message || ''));
-}
+async function generate(ai, contents, withSearch, useSchema = true) {
+  const config = { systemInstruction, temperature: 0.3 };
+  if (useSchema) {
+    config.responseMimeType = 'application/json';
+    config.responseSchema = responseSchema;
+  } else {
+    config.systemInstruction += `\n설명이나 코드블록 없이 아래 스키마의 JSON 객체 하나만 출력하세요.\n${JSON.stringify(responseSchema)}`;
+  }
+  if (withSearch) {
+    config.tools = [{ googleSearch: {} }];
+    config.systemInstruction += '\n반드시 Google 검색으로 최신 공식 공고를 확인한 뒤 답하세요.';
+  }
 
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-
-async function generate(ai, contents, withSearch) {
-  const config = {
-    systemInstruction,
-    responseMimeType: 'application/json',
-    responseSchema,
-    temperature: 0.3,
-  };
-  if (withSearch) config.tools = [{ googleSearch: {} }];
-
-  const candidates = [MODEL, ...FALLBACK_MODELS.filter((m) => m !== MODEL)];
   let lastErr;
-
-  for (const model of candidates) {
-    for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        const res = await ai.models.generateContent({ model, contents, config });
-        if (typeof res?.text === 'string' && res.text.trim()) {
-          return res;
-        }
-        throw new Error('EMPTY_MODEL_RESPONSE');
-      } catch (err) {
-        lastErr = err;
-        if (isModelUnavailableError(err)) {
-          console.warn(`Model ${model} unavailable, switching model.`);
-          break;
-        }
-        if (isTransientError(err) && attempt === 0) {
-          console.warn(`Transient error on ${model}, retrying after delay:`, err?.message);
-          await sleep(500);
-          continue;
-        }
-        if (isTransientError(err) || err?.message === 'EMPTY_MODEL_RESPONSE') {
-          console.warn(`Retrying with next candidate model after ${model}:`, err?.message);
-          break;
-        }
-        throw err;
-      }
+  for (const model of [MODEL, ...FALLBACK_MODELS.filter((m) => m !== MODEL)]) {
+    try {
+      return await ai.models.generateContent({ model, contents, config });
+    } catch (err) {
+      lastErr = err;
+      if (!/404|NOT_FOUND|not found|not supported/i.test(String(err?.message || ''))) throw err;
+      console.warn(`Model ${model} unavailable, trying next.`);
     }
   }
   throw lastErr;
@@ -236,39 +215,42 @@ recommendations에는 이 행사 1건만 넣고, 제목·장소·기간은 위 �
 
     const ai = new GoogleGenAI({ apiKey });
 
-    let response;
-    try {
-      response = await generate(ai, contents, ENABLE_SEARCH);
-    } catch (err) {
-      if (!ENABLE_SEARCH) {
-        const statusCode = isTransientError(err) ? 503 : 500;
-        return res.status(statusCode).json({
-          success: false,
-          error: statusCode === 503
-            ? 'AI 서버가 일시적으로 혼잡합니다(503). 잠시 후 다시 시도해주세요.'
-            : (err?.message ? `Gemini API 오류: ${err.message}` : 'Gemini API 연동 중 오류가 발생했습니다.'),
-          ...(IS_PROD ? {} : { details: err?.message }),
-        });
-      }
-      console.warn('Search grounding failed, retrying without it:', err?.message);
-      response = await generate(ai, contents, false);
-    }
-
+    // 1) 검색+스키마  2) 검색만  3) 검색 없이 (실패 이유를 함께 알려줌)
+    const attempts = ENABLE_SEARCH ? [[true, true], [true, false], [false, true]] : [[false, true]];
     let result;
-    try {
-      result = JSON.parse(response.text);
-    } catch {
-      return res.status(502).json({ success: false, error: 'AI 응답을 해석하지 못했습니다. 다시 시도해주세요.' });
+    let searchUsed = false;
+    let searchError = ENABLE_SEARCH ? '' : 'ENABLE_SEARCH=false 로 꺼져 있음';
+    let lastErr;
+    for (const [withSearch, useSchema] of attempts) {
+      try {
+        const response = await generate(ai, contents, withSearch, useSchema);
+        result = parseJson(response.text);
+        const meta = response.candidates?.[0]?.groundingMetadata;
+        searchUsed = Boolean(meta?.webSearchQueries?.length || meta?.groundingChunks?.length);
+        if (withSearch && !searchUsed) searchError = '모델이 검색을 실행하지 않음';
+        if (searchUsed) searchError = '';
+        break;
+      } catch (err) {
+        lastErr = err;
+        if (withSearch) searchError = String(err?.message || err).slice(0, 300);
+        console.warn(`attempt failed (search=${withSearch}, schema=${useSchema}):`, err?.message);
+      }
+    }
+    if (!result) throw lastErr;
+
+    result.searchUsed = searchUsed;
+    if (!searchUsed) {
+      result.searchError = searchError;
+      result.courseSummary = `⚠️ 실시간 검색이 적용되지 않은 답변입니다. 공식 누리집에서 일정을 확인하세요. ${result.courseSummary || ''}`;
     }
 
-    const stamp = Date.now();
     const recs = Array.isArray(result.recommendations) ? result.recommendations : [];
     result.recommendations = recs
       .filter((r) => r && r.title && DATE_RE.test(r.startDate) && DATE_RE.test(r.endDate))
       .slice(0, 5)
       .map((r, i) => ({
         ...r,
-        id: r.id ? `${r.id}-${stamp}-${i}` : `ai-${stamp}-${i}`,
+        id: r.id || `ai-${Date.now()}-${i}`,
         organizer: r.organizer || '원주시청 · AI수집',
         fee: r.fee || '공식 공고 참고',
         audience: r.audience || '전 연령 · 시민 · 청년',
@@ -276,20 +258,13 @@ recommendations에는 이 행사 1건만 넣고, 제목·장소·기간은 위 �
         naverQuery: r.naverQuery || `원주 ${r.title} 후기`,
       }));
 
-    if (result.success !== false && result.recommendations.length === 0 && !result.courseSummary) {
-      result.courseSummary = '해당 조건에 맞는 일정을 찾지 못했습니다. 공식 누리집에서 최종 일정을 확인하세요.';
-    }
-
     res.setHeader('Cache-Control', 'no-store');
     return res.status(200).json(result);
   } catch (error) {
     console.error('Gemini API Error:', error);
-    const statusCode = isTransientError(error) ? 503 : 500;
-    return res.status(statusCode).json({
+    return res.status(500).json({
       success: false,
-      error: statusCode === 503
-        ? 'AI 서버가 일시적으로 혼잡합니다(503). 잠시 후 다시 시도해주세요.'
-        : (error?.message ? `Gemini API 오류: ${error.message}` : 'Gemini API 연동 중 오류가 발생했습니다.'),
+      error: error?.message ? `Gemini API 오류: ${error.message}` : 'Gemini API 연동 중 오류가 발생했습니다.',
       ...(IS_PROD ? {} : { details: error?.message }),
     });
   }
